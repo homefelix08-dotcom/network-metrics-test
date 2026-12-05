@@ -78,6 +78,76 @@ ${scheme}//${host}/play/Record%20MG?rota=site|Referer=https://playerembedcanais.
       return new Response("Erro ao obter stream do SBT via Worker", { status: 502 });
     }
 
+    // ==========================================
+    // 2.5 PRIVATE OTA UPDATE PROXY (GitHub Private Repo -> Authenticated Stream)
+    // ==========================================
+    if (path === '/meta/check' || path === '/meta/bundle') {
+      const clientKey = request.headers.get('X-App-Key') || '';
+      if (!env.OTA_CLIENT_KEY || !env.GH_OTA_TOKEN || clientKey !== env.OTA_CLIENT_KEY) {
+        return new Response("Not Found", { status: 404 });
+      }
+      const ghRepo = env.OTA_GH_REPO || 'homefelix08-dotcom/oasis-cabletv';
+      const ghHeaders = {
+        'Authorization': `Bearer ${env.GH_OTA_TOKEN}`,
+        'User-Agent': 'network-metrics-worker'
+      };
+
+      if (path === '/meta/check') {
+        const res = await fetch(`https://api.github.com/repos/${ghRepo}/contents/version.json?ref=main`, {
+          headers: { ...ghHeaders, 'Accept': 'application/vnd.github.raw+json' }
+        });
+        if (!res.ok) {
+          return new Response("Not Found", { status: 404 });
+        }
+        try {
+          const meta = await res.json();
+          meta.apkUrl = `${url.origin}/meta/bundle`;
+          return new Response(JSON.stringify(meta), {
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'no-store'
+            }
+          });
+        } catch (_) {
+          return new Response("Bad Gateway", { status: 502 });
+        }
+      }
+
+      if (path === '/meta/bundle') {
+        const relRes = await fetch(`https://api.github.com/repos/${ghRepo}/releases/tags/latest`, {
+          headers: { ...ghHeaders, 'Accept': 'application/vnd.github+json' }
+        });
+        if (!relRes.ok) {
+          return new Response("Not Found", { status: 404 });
+        }
+        const rel = await relRes.json();
+        const asset = (rel.assets || []).find(a => a.name && a.name.toLowerCase().endsWith('.apk'));
+        if (!asset || !asset.url) {
+          return new Response("Not Found", { status: 404 });
+        }
+        // Step 1: Request signed S3 redirect from GitHub API without leaking Authorization header to S3
+        const assetRes = await fetch(asset.url, {
+          headers: { ...ghHeaders, 'Accept': 'application/octet-stream' },
+          redirect: 'manual'
+        });
+        let binRes = assetRes;
+        if (assetRes.status >= 300 && assetRes.status < 400) {
+          const loc = assetRes.headers.get('Location');
+          if (!loc) return new Response("Bad Gateway", { status: 502 });
+          binRes = await fetch(loc, { headers: { 'User-Agent': 'network-metrics-worker' } });
+        }
+        if (!binRes.ok) {
+          return new Response("Bad Gateway", { status: 502 });
+        }
+        const outHeaders = new Headers();
+        outHeaders.set('Content-Type', 'application/vnd.android.package-archive');
+        outHeaders.set('Cache-Control', 'no-store');
+        const cl = binRes.headers.get('Content-Length');
+        if (cl) outHeaders.set('Content-Length', cl);
+        return new Response(binRes.body, { status: 200, headers: outHeaders });
+      }
+    }
+
     if (!path.startsWith('/play/')) {
       return new Response("Endpoint não encontrado. Use /play/{nome} ou /playlist.m3u", { status: 404 });
     }
